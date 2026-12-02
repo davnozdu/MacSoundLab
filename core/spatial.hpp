@@ -147,6 +147,60 @@ private:
     std::array<float, kHop> extra_{};
 };
 
+// Coherence-based stereo upmix (2.0 -> 7.1) with front-stage focus and warm midband envelopment.
+class CoherenceUpmix {
+public:
+    static constexpr int kN = 4 * kHop;
+    static constexpr int kBins = kN / 2 + 1;
+
+    void init(float sample_rate);
+    void reset();
+    void process_scene(const float* l, const float* r, Profile profile,
+                       float* front_l, float* front_r, float* centre,
+                       float* side_l, float* side_r, float* rear_l, float* rear_r);
+
+private:
+    static constexpr int kOut = 7;
+    RealFFT fft_{kN};
+    float sample_rate_ = 48000.0f;
+    float alpha_ = 0.9f;
+    std::vector<float> window_;
+    std::array<std::vector<float>, 2> history_;
+    std::array<std::vector<std::complex<float>>, 2> spec_;
+    std::array<std::vector<std::complex<float>>, kOut> out_spec_;
+    std::array<std::vector<float>, kOut> ola_;
+    std::vector<float> frame_;
+    std::vector<float> pll_, prr_;
+    std::vector<std::complex<float>> plr_;
+};
+
+// 6-band warm-neutral adaptive scene EQ + gentle low-end pulse (zero treble harshness).
+class SceneProcessor {
+public:
+    static constexpr int kBands = 6;
+
+    void init(float sample_rate);
+    void reset();
+    void process(float* left, float* right, Profile profile);
+
+private:
+    float sample_rate_ = 48000.0f;
+    float rms_alpha_ = 0.99f;
+    float gain_slew_ = 0.01f;
+    float fast_att_ = 0.0f;
+    float fast_rel_ = 0.0f;
+    float slow_att_ = 0.0f;
+    float slow_rel_ = 0.0f;
+    float low_fast_ = 0.0f;
+    float low_slow_ = 0.0f;
+
+    std::array<BiquadFilter, kBands - 1> xover_;
+    std::array<float, kBands> band_power_{};
+    std::array<float, kBands> band_gain_{};
+    std::array<std::array<float, kHop>, kBands> b_left_{};
+    std::array<std::array<float, kHop>, kBands> b_right_{};
+};
+
 class Renderer {
 public:
     void init(float sample_rate);
@@ -237,6 +291,7 @@ private:
     BiquadFilter cinema_air_;
     BiquadFilter speech_hp_;
     BiquadFilter speech_presence_;
+    BiquadFilter speech_presence_hp_;
     BiquadFilter speech_tame_;
     BiquadFilter speech_lift_lp_;
     // Built-in laptop speakers: the side channel dies in the acoustic crosstalk
@@ -255,6 +310,8 @@ private:
     BiquadFilter speaker_lfe_;
     BiquadFilter glasses_bass_;
     CrosstalkWidener widener_;
+    CoherenceUpmix upmix_;
+    SceneProcessor scene_proc_;
     Dynamics dynamics_;
 
     double clock_ = 0.0;

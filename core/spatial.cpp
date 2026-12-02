@@ -28,12 +28,11 @@ constexpr float kSpeakerTrimSurround = 0.3981072f; // 10^(-8.0/20)
 // The host application provides both paths through Renderer::set_model_paths.
 #endif
 constexpr float kGlassesBassGain = 0.2589254f;     // 10^(2.0/20) - 1
+constexpr float kUpmixMakeup = 1.3182567f;         // 10^(2.4/20)
 
 struct ProfileParams {
-    float dialogue;      // centre gain for the separated voice (neural path)
-    float passive_centre; // centre gain without the separator: the passive 50%
-                          // split leaves most of the voice in FL/FR, so the
-                          // centre needs more to lift dialogue at all
+    float dialogue;      // centre gain for the separated voice / STFT scene centre
+    float passive_centre; // centre gain without the separator (Speech mono path)
     float room;
     float rt60;
     bool compress;
@@ -44,23 +43,19 @@ struct ProfileParams {
 ProfileParams get_profile_params(Profile p) {
     switch (p) {
         case Profile::Movie:
-            // Passive centre x2.0: measured +1.7 dB voice over background vs Game
-            // (x1.26 gave +0.1). With the separator the voice is already
-            // isolated (+15 dB in its stem), so the neural path keeps x1.26.
-            return {1.2589254f, 2.0f, 0.26f, 0.40f, true, 0.48f, 0.42f};
+            // Listener in the middle of a warm cinema hall (0.40s, 0.21 mix).
+            return {1.2589254f, 2.0f, 0.21f, 0.40f, true, 0.44f, 0.36f};
         case Profile::Music:
-            return {1.0f, 1.0f, 0.28f, 0.25f, false, 0.38f, 0.32f};
+            // Smooth, enveloping concert hall (0.42s, 0.24 mix). Center (0°) is trimmed
+            // to 0.80 (-1.9 dB) to compensate for binaural 0° summation and frontal pinna
+            // gain so lead vocals sit naturally with the band instead of spiking on high notes.
+            return {0.80f, 0.80f, 0.24f, 0.42f, false, 0.34f, 0.24f};
         case Profile::Speech:
-            // Podcast / audiobook: dialogue lifted and compressed, but the stereo
-            // image of the source is kept - a YouTube talk still has music and
-            // effects at the sides, and collapsing them to mono is not "cleaner",
-            // it is just flat. The room follows the user's switch.
-            // Ambience trimmed against the other profiles: it was the main
-            // masker of the voice on headphones.
-            return {1.20f, 1.8f, 0.26f, 0.22f, true, 0.30f, 0.18f};
+            return {1.20f, 1.8f, 0.20f, 0.22f, true, 0.30f, 0.18f};
         case Profile::Game:
         default:
-            return {1.0f, 1.0f, 0.30f, 0.22f, false, 0.45f, 0.40f};
+            // Tight, natural 3D room (0.28s, 0.17 mix) for out-of-head spatial awareness.
+            return {1.0f, 1.0f, 0.17f, 0.28f, false, 0.40f, 0.32f};
     }
 }
 
@@ -106,12 +101,31 @@ std::vector<float> generate_room_response(float rt60, float sample_rate, uint32_
 
     BiquadFilter low_f, air_f;
     low_f.configure_lowpass_2nd(2500.0f, sample_rate, 1);
-    air_f.configure_lowpass_2nd(9000.0f, sample_rate, 1);
+    // 2nd-order warm roll-off (3.8 kHz, -12 dB/oct) keeps direct >4 kHz treble 100%
+    // pure and natural with zero comb-filter / plastic coloration from room reflections.
+    air_f.configure_lowpass_2nd(3800.0f, sample_rate, 1);
 
     Rng rng(seed);
     std::vector<float> noise(length);
     std::vector<float> low(length);
     std::vector<float> tail(length);
+
+    struct EarlyRef {
+        float delay_s;
+        float itd_s;
+        float near_gain;
+        float far_gain;
+        float sign;
+    };
+    constexpr EarlyRef kEarlyRefs[] = {
+        {0.0052f, 0.00000f, 0.78f, 0.78f,  1.0f},
+        {0.0080f, 0.00036f, 0.68f, 0.44f, -1.0f},
+        {0.0110f, 0.00004f, 0.62f, 0.60f,  1.0f},
+        {0.0140f, -0.00038f, 0.42f, 0.58f, -1.0f},
+        {0.0180f, 0.00030f, 0.40f, 0.32f,  1.0f},
+        {0.0235f, -0.00024f, 0.28f, 0.32f, -1.0f},
+        {0.0290f, 0.00008f, 0.24f, 0.22f,  1.0f},
+    };
 
     double energy_sum = 0.0;
     for (int send = 0; send < 2; ++send) {
@@ -129,20 +143,23 @@ std::vector<float> generate_room_response(float rt60, float sample_rate, uint32_
                 float d_high = std::exp(-6.91f * t / (rt60 * 0.45f));
                 tail[i] = low[i] * d_low + high * d_high;
             }
-            air_f.process_inplace(tail.data(), 0, length);
             for (int i = 0; i < length; ++i) {
                 float t = static_cast<float>(i) / sample_rate;
-                float onset = std::clamp((t - 0.008f) / 0.02f, 0.0f, 1.0f);
+                float onset = std::clamp((t - 0.012f) / 0.022f, 0.0f, 1.0f);
                 tail[i] *= onset;
             }
-            bool same_side = (send == ear);
-            for (int r = 0; r < 10; ++r) {
-                float delay = rng.uniform(0.003f, 0.03f);
-                float gain = rng.uniform(0.3f, 0.7f) * (same_side ? 1.0f : 0.55f) * (1.0f - delay / 0.04f);
-                float sign = (rng.next_u32() & 1) ? 1.0f : -1.0f;
-                int idx = std::min(length - 1, static_cast<int>(delay * sample_rate));
-                tail[idx] += gain * sign * 6.0f;
+            const bool same_side = (send == ear);
+            for (const auto& r : kEarlyRefs) {
+                const float ear_delay = r.delay_s + (same_side ? 0.0f : r.itd_s) -
+                                        (same_side && r.itd_s < 0.0f ? r.itd_s : 0.0f);
+                const float gain = same_side ? r.near_gain : r.far_gain;
+                const int idx = std::clamp(static_cast<int>(ear_delay * sample_rate), 1, length - 2);
+                const float amp = gain * r.sign * 4.2f;
+                tail[idx - 1] += amp * 0.25f;
+                tail[idx]     += amp * 0.50f;
+                tail[idx + 1] += amp * 0.25f;
             }
+            air_f.process_inplace(tail.data(), 0, length);
             float* dst = &resp[(send * 2 + ear) * length];
             double path_e = 0.0;
             for (int i = 0; i < length; ++i) {
@@ -558,6 +575,284 @@ void CrosstalkWidener::process(float* left, float* right) {
     }
 }
 
+// --- CoherenceUpmix ---
+
+void CoherenceUpmix::init(float sample_rate) {
+    sample_rate_ = sample_rate;
+    constexpr double kTwoPi = 2.0 * kPi;
+    window_.resize(kN);
+    for (int i = 0; i < kN; ++i) {
+        window_[i] = static_cast<float>(std::sqrt(0.5 - 0.5 * std::cos(kTwoPi * i / kN)));
+    }
+    alpha_ = std::exp(-static_cast<float>(kHop) / (sample_rate * 0.06f));
+    for (auto& h : history_) h.assign(kN, 0.0f);
+    for (auto& s : spec_) s.assign(kBins, {0.0f, 0.0f});
+    for (auto& s : out_spec_) s.assign(kBins, {0.0f, 0.0f});
+    for (auto& o : ola_) o.assign(kN, 0.0f);
+    frame_.assign(kN, 0.0f);
+    pll_.assign(kBins, 0.0f);
+    prr_.assign(kBins, 0.0f);
+    plr_.assign(kBins, {0.0f, 0.0f});
+}
+
+void CoherenceUpmix::reset() {
+    for (auto& h : history_) std::fill(h.begin(), h.end(), 0.0f);
+    for (auto& o : ola_) std::fill(o.begin(), o.end(), 0.0f);
+    std::fill(pll_.begin(), pll_.end(), 0.0f);
+    std::fill(prr_.begin(), prr_.end(), 0.0f);
+    std::fill(plr_.begin(), plr_.end(), std::complex<float>{0.0f, 0.0f});
+}
+
+void CoherenceUpmix::process_scene(const float* l, const float* r, Profile profile,
+                                   float* front_l, float* front_r, float* centre,
+                                   float* side_l, float* side_r, float* rear_l, float* rear_r) {
+    const float* in[2] = {l, r};
+    for (int c = 0; c < 2; ++c) {
+        auto& h = history_[c];
+        std::memmove(h.data(), h.data() + kHop, (kN - kHop) * sizeof(float));
+        std::memcpy(h.data() + kN - kHop, in[c], kHop * sizeof(float));
+        for (int i = 0; i < kN; ++i) frame_[i] = h[i] * window_[i];
+        fft_.forward(frame_.data(), spec_[c].data());
+    }
+    const float a = alpha_;
+    const float bin_hz = sample_rate_ / static_cast<float>(kN);
+    const bool is_speech = (profile == Profile::Speech);
+    const bool is_movie = (profile == Profile::Movie);
+    const bool is_music = (profile == Profile::Music);
+    const float max_side_send = is_speech ? 0.08f : (is_music ? 0.16f : (is_movie ? 0.26f : 0.24f));
+    const float amb_side_gain = is_speech ? 0.14f : (is_music ? 0.46f : (is_movie ? 0.52f : 0.48f));
+    const float front_edge_gain = is_speech ? 1.0f : (is_music ? 1.06f : 1.08f);
+
+    for (int k = 0; k < kBins; ++k) {
+        const std::complex<float> L = spec_[0][k], R = spec_[1][k];
+        const float nl = std::norm(L), nr = std::norm(R);
+        pll_[k] = a * pll_[k] + (1.0f - a) * nl;
+        prr_[k] = a * prr_[k] + (1.0f - a) * nr;
+        plr_[k] = a * plr_[k] + (1.0f - a) * (L * std::conj(R));
+
+        const float total = pll_[k] + prr_[k];
+        const float coherence = std::min(1.0f, std::abs(plr_[k]) / std::sqrt(pll_[k] * prr_[k] + 1e-24f));
+        const float pan = (pll_[k] - prr_[k]) / (total + 1e-24f);
+        const float abs_pan = std::abs(pan);
+        const float centred = (1.0f - abs_pan) * (1.0f - abs_pan);
+        const float ambient = (1.0f - coherence) * (1.0f - abs_pan);
+        const float direct = 1.0f - ambient;
+
+        const float freq = k * bin_hz;
+        const float sub_w = std::clamp((130.0f - freq) / 50.0f, 0.0f, 1.0f);
+        const float inst_lo = std::clamp((freq - 180.0f) / 140.0f, 0.0f, 1.0f);
+        const float inst_hi = std::clamp((5000.0f - freq) / 1800.0f, 0.0f, 1.0f);
+        const float inst_w = inst_lo * inst_hi;
+
+        const std::complex<float> dl = direct * L;
+        const std::complex<float> dr = direct * R;
+
+        float centre_w = centred;
+        if (is_speech) {
+            centre_w = 0.65f + 0.35f * centred;
+        } else if (is_movie && freq >= 200.0f && freq <= 4500.0f) {
+            centre_w = 1.0f - abs_pan;
+        } else if (is_music) {
+            centre_w = 0.85f * centred;
+        }
+        const std::complex<float> mid = 0.5f * (1.0f - sub_w) * centre_w * (dl + dr);
+        const std::complex<float> fl_base = dl - mid;
+        const std::complex<float> fr_base = dr - mid;
+        float centre_pinna_trim = 1.0f;
+        if (is_music && freq > 600.0f && freq < 5000.0f) {
+            const float mid_up = std::clamp((freq - 600.0f) / 600.0f, 0.0f, 1.0f);
+            const float hi_up  = std::clamp((freq - 1600.0f) / 800.0f, 0.0f, 1.0f);
+            const float dn     = std::clamp((5000.0f - freq) / 1000.0f, 0.0f, 1.0f);
+            centre_pinna_trim = 1.0f - (0.10f * mid_up + 0.09f * hi_up) * dn;
+        }
+
+        const float send = max_side_send * abs_pan * inst_w;
+        const float keep = std::sqrt(std::max(0.0f, 1.0f - send * send));
+
+        const float amb_scale = is_speech ? 0.12f : (1.0f - 0.80f * sub_w);
+        const std::complex<float> stereo_diff = 0.5f * (L - R);
+        const float wrap_base = is_speech ? 0.0f : (is_music ? 0.14f : (is_movie ? 0.10f : 0.08f));
+        const float wrap_send = wrap_base * inst_w;
+        const std::complex<float> al = (ambient * amb_scale) * L + wrap_send * stereo_diff;
+        const std::complex<float> ar = (ambient * amb_scale) * R - wrap_send * stereo_diff;
+
+        out_spec_[0][k] = fl_base * (keep * front_edge_gain);
+        out_spec_[1][k] = fr_base * (keep * front_edge_gain);
+        out_spec_[2][k] = mid * centre_pinna_trim;
+        out_spec_[3][k] = al * amb_side_gain + fl_base * send;
+        out_spec_[4][k] = ar * amb_side_gain + fr_base * send;
+        out_spec_[5][k] = al;
+        out_spec_[6][k] = ar;
+    }
+
+    float* outs[kOut] = {front_l, front_r, centre, side_l, side_r, rear_l, rear_r};
+    for (int o = 0; o < kOut; ++o) {
+        fft_.inverse(out_spec_[o].data(), frame_.data());
+        auto& acc = ola_[o];
+        for (int i = 0; i < kN; ++i) acc[i] += frame_[i] * window_[i] * 0.5f;
+        std::memcpy(outs[o], acc.data(), kHop * sizeof(float));
+        std::memmove(acc.data(), acc.data() + kHop, (kN - kHop) * sizeof(float));
+        std::fill(acc.end() - kHop, acc.end(), 0.0f);
+    }
+}
+
+// --- SceneProcessor ---
+
+void SceneProcessor::init(float sample_rate) {
+    sample_rate_ = sample_rate;
+    constexpr float kCutoffs[kBands - 1] = {100.0f, 250.0f, 550.0f, 2200.0f, 5500.0f};
+    for (int i = 0; i < kBands - 1; ++i) {
+        xover_[i].configure_lowpass_2nd(kCutoffs[i], sample_rate, 2);
+    }
+    rms_alpha_ = std::exp(-static_cast<float>(kHop) / (sample_rate * 0.70f));
+    gain_slew_ = 1.0f - std::exp(-static_cast<float>(kHop) / (sample_rate * 0.30f));
+    fast_att_ = std::exp(-1.0f / (sample_rate * 0.0015f));
+    fast_rel_ = std::exp(-1.0f / (sample_rate * 0.020f));
+    slow_att_ = std::exp(-1.0f / (sample_rate * 0.030f));
+    slow_rel_ = std::exp(-1.0f / (sample_rate * 0.140f));
+    reset();
+}
+
+void SceneProcessor::reset() {
+    for (auto& f : xover_) f.reset();
+    band_power_.fill(1e-4f);
+    band_gain_.fill(1.0f);
+    low_fast_ = 0.0f;
+    low_slow_ = 0.0f;
+}
+
+void SceneProcessor::process(float* left, float* right, Profile profile) {
+    if (profile == Profile::Speech || profile == Profile::Off) return;
+    std::array<float, kHop> prev_l{}, prev_r{}, lp_l{}, lp_r{};
+    for (int b = 0; b < kBands - 1; ++b) {
+        xover_[b].process(left, lp_l.data(), 0, kHop);
+        xover_[b].process(right, lp_r.data(), 1, kHop);
+        if (b == 0) {
+            b_left_[0] = lp_l;
+            b_right_[0] = lp_r;
+        } else {
+            for (int i = 0; i < kHop; ++i) {
+                b_left_[b][i] = lp_l[i] - prev_l[i];
+                b_right_[b][i] = lp_r[i] - prev_r[i];
+            }
+        }
+        prev_l = lp_l;
+        prev_r = lp_r;
+    }
+    for (int i = 0; i < kHop; ++i) {
+        b_left_[kBands - 1][i] = left[i] - prev_l[i];
+        b_right_[kBands - 1][i] = right[i] - prev_r[i];
+    }
+
+    float total_energy = 0.0f;
+    std::array<float, kBands> cur_power{};
+    for (int b = 0; b < kBands; ++b) {
+        double sum = 0.0;
+        for (int i = 0; i < kHop; ++i) {
+            sum += static_cast<double>(b_left_[b][i]) * b_left_[b][i] +
+                   static_cast<double>(b_right_[b][i]) * b_right_[b][i];
+        }
+        cur_power[b] = static_cast<float>(sum / (2.0 * kHop));
+        total_energy += cur_power[b];
+    }
+
+    std::array<float, kBands> target_rel{};
+    std::array<float, kBands> base_db{};
+    float adapt_strength = 0.14f;
+    float min_db = -2.2f, max_db = 2.0f, max_hi_db = 0.0f;
+    float low_trans = 0.14f;
+    float mid_punch_lift = 1.0f;
+    switch (profile) {
+        case Profile::Music:
+            target_rel = {-0.5f, 1.2f, 1.2f, 1.0f, -3.0f, -4.2f};
+            base_db    = { 1.6f, 1.0f, 0.0f, -0.5f, -1.2f, -1.5f};
+            adapt_strength = 0.14f;
+            min_db = -2.5f; max_db = 2.2f; max_hi_db = -0.3f;
+            low_trans = 0.18f;
+            mid_punch_lift = 1.04f;
+            break;
+        case Profile::Movie:
+            target_rel = {-0.4f, 1.0f, 1.2f, 2.0f, -2.6f, -4.0f};
+            base_db    = { 1.2f, 0.6f, -0.2f, 0.0f, -0.8f, -1.0f};
+            adapt_strength = 0.15f;
+            min_db = -2.2f; max_db = 2.0f; max_hi_db = 0.0f;
+            low_trans = 0.14f;
+            break;
+        case Profile::Game:
+        default:
+            target_rel = {-0.6f, 1.0f, 1.2f, 1.8f, -2.6f, -3.8f};
+            base_db    = { 1.0f, 0.5f, -0.2f, 0.0f, -0.6f, -0.8f};
+            adapt_strength = 0.15f;
+            min_db = -2.2f; max_db = 2.0f; max_hi_db = 0.0f;
+            low_trans = 0.15f;
+            break;
+    }
+
+    std::array<float, kBands> target_gain{};
+    if (total_energy > 1e-8f) {
+        float mean_db = 0.0f;
+        std::array<float, kBands> band_db{};
+        for (int b = 0; b < kBands; ++b) {
+            band_power_[b] = rms_alpha_ * band_power_[b] + (1.0f - rms_alpha_) * cur_power[b];
+            band_db[b] = 10.0f * std::log10(band_power_[b] + 1e-12f);
+            mean_db += band_db[b];
+        }
+        mean_db /= static_cast<float>(kBands);
+        for (int b = 0; b < kBands; ++b) {
+            const float rel_db = band_db[b] - mean_db;
+            const float corr_db = base_db[b] + (target_rel[b] - rel_db) * adapt_strength;
+            const float hi_cap = (b >= 4) ? max_hi_db : max_db;
+            const float clamped_db = std::clamp(corr_db, min_db, hi_cap);
+            target_gain[b] = std::pow(10.0f, clamped_db / 20.0f);
+        }
+    } else {
+        target_gain.fill(1.0f);
+    }
+
+    std::array<float, kBands> step{};
+    for (int b = 0; b < kBands; ++b) {
+        const float next = band_gain_[b] + (target_gain[b] - band_gain_[b]) * gain_slew_;
+        step[b] = (next - band_gain_[b]) / static_cast<float>(kHop);
+    }
+
+    for (int i = 0; i < kHop; ++i) {
+        float low_boost = 1.0f;
+        if (low_trans > 0.0f) {
+            const float amp = 0.5f * (std::abs(b_left_[0][i] + b_left_[1][i]) +
+                                      std::abs(b_right_[0][i] + b_right_[1][i]));
+            const float fc = (amp > low_fast_) ? fast_att_ : fast_rel_;
+            const float sc = (amp > low_slow_) ? slow_att_ : slow_rel_;
+            low_fast_ = fc * low_fast_ + (1.0f - fc) * amp;
+            low_slow_ = sc * low_slow_ + (1.0f - sc) * amp;
+            const float ratio = low_fast_ / (low_slow_ + 1e-5f);
+            if (ratio > 1.08f) {
+                low_boost = 1.0f + low_trans * std::min(1.0f, (ratio - 1.08f));
+            }
+        }
+        float ol = 0.0f, or_ = 0.0f;
+        for (int b = 0; b < kBands; ++b) {
+            float g = band_gain_[b] + step[b] * static_cast<float>(i + 1);
+            if (b == 1) g *= low_boost;
+            float bl = b_left_[b][i] * g;
+            float br = b_right_[b][i] * g;
+            if (b == 1 && mid_punch_lift != 1.0f) {
+                const float m = 0.5f * (bl + br) * mid_punch_lift;
+                const float s = 0.5f * (bl - br);
+                bl = m + s;
+                br = m - s;
+            }
+            ol += bl;
+            or_ += br;
+        }
+        left[i] = ol;
+        right[i] = or_;
+    }
+
+    for (int b = 0; b < kBands; ++b) {
+        band_gain_[b] += step[b] * static_cast<float>(kHop);
+    }
+}
+
 // --- Renderer ---
 
 void Renderer::init(float sample_rate) {
@@ -571,12 +866,12 @@ void Renderer::init(float sample_rate) {
     // control thread raced with the convolver and its FFT scratch (audible clicks).
     const int room_len = static_cast<int>(kRoomSeconds * sample_rate);
     {
-        const auto game = generate_room_response(0.22f, sample_rate, 7);
+        const auto game = generate_room_response(0.28f, sample_rate, 7);
         room_.init(2, 2, room_len, game.data(), false);
         room_set_game_ = 0;
     }
     room_set_movie_ = room_.add_response_set(room_len, generate_room_response(0.40f, sample_rate, 7).data());
-    room_set_music_ = room_.add_response_set(room_len, generate_room_response(0.25f, sample_rate, 7).data());
+    room_set_music_ = room_.add_response_set(room_len, generate_room_response(0.42f, sample_rate, 7).data());
 
     ambience_delay_.init(2, static_cast<int>(kAmbienceDelaySec * sample_rate));
     speaker_delay_.init(1, static_cast<int>(0.012f * sample_rate));
@@ -584,19 +879,17 @@ void Renderer::init(float sample_rate) {
     speaker_lfe_.configure_lowpass_2nd(120.0f, sample_rate, 1);
     glasses_bass_.configure_lowpass_2nd(220.0f, sample_rate, 2);
     cinema_air_.configure_highpass_2nd(4500.0f, sample_rate, 2);
-    // Speech chain: rumble out of the way, presence lifted so consonants cut through
-    // on a phone speaker, and the top closed at 11 kHz - a podcast carries nothing
-    // above that except codec noise, which is what the shelf would amplify into hiss.
     speech_hp_.configure_highpass_2nd(95.0f, sample_rate, 2);
     speech_presence_.configure_high_shelf(2800.0f, 2.8f, sample_rate, 2);
+    speech_presence_hp_.configure_high_shelf(3000.0f, 1.5f, sample_rate, 2);
     speech_tame_.configure_lowpass_2nd(11000.0f, sample_rate, 2);
     speech_lift_lp_.configure_lowpass_2nd(3000.0f, sample_rate, 2);
-    // Small drivers waste their excursion below ~70 Hz and bury consonants in
-    // 200-500 Hz; a rumble cut plus a presence shelf is what is actually audible.
     glasses_air_.configure_high_shelf(4000.0f, 2.5f, sample_rate, 2);
     small_hp_.configure_highpass_2nd(75.0f, sample_rate, 2);
     small_presence_.configure_high_shelf(2200.0f, 4.5f, sample_rate, 2);
     widener_.init(sample_rate);
+    upmix_.init(sample_rate);
+    scene_proc_.init(sample_rate);
     dynamics_.init(sample_rate);
 
     take_snapshot();
@@ -614,12 +907,15 @@ void Renderer::reset() {
     cinema_air_.reset();
     speech_hp_.reset();
     speech_presence_.reset();
+    speech_presence_hp_.reset();
     speech_tame_.reset();
     speech_lift_lp_.reset();
     glasses_air_.reset();
     small_hp_.reset();
     small_presence_.reset();
     widener_.reset();
+    upmix_.reset();
+    scene_proc_.reset();
     dynamics_.reset();
     mono_weight_ = 0.0f;
     clock_ = 0.0;
@@ -781,8 +1077,8 @@ void Renderer::make_stereo_feeds(bool& has_lfe) {
         for (int i = 0; i < kHop; ++i) {
             float vl = (dry[i] - sep_rest[i]) * 0.75f;
             float vr = (dry[kHop + i] - sep_rest[kHop + i]) * 0.75f;
-            float al = air_l[i] * 0.26f;
-            float ar = air_r[i] * 0.26f;
+            float al = air_l[i] * 0.10f;
+            float ar = air_r[i] * 0.10f;
             float rl = dry[i] - vl + al;
             float rr = dry[kHop + i] - vr + ar;
             float amb_l = sep_rest[i] + al;
@@ -805,6 +1101,37 @@ void Renderer::make_stereo_feeds(bool& has_lfe) {
         return;
     }
 #endif
+
+    if (profile_ != Profile::Speech) {
+        std::array<float, kHop> centre{}, side_l{}, side_r{};
+        upmix_.process_scene(fl, fr, profile_, &feeds_[0 * kHop], &feeds_[1 * kHop],
+                             centre.data(), side_l.data(), side_r.data(),
+                             &amb[0 * kHop], &amb[1 * kHop]);
+        const float scene_side_gain = (profile_ == Profile::Music) ? 0.55f : 0.65f;
+        for (int i = 0; i < kHop; ++i) {
+            feeds_[0 * kHop + i] *= kUpmixMakeup;
+            feeds_[1 * kHop + i] *= kUpmixMakeup;
+            feeds_[2 * kHop + i] = centre[i] * kUpmixMakeup * cfg.dialogue;
+            feeds_[5 * kHop + i] = side_l[i] * kUpmixMakeup * scene_side_gain;
+            feeds_[6 * kHop + i] = side_r[i] * kUpmixMakeup * scene_side_gain;
+            amb[0 * kHop + i] *= kUpmixMakeup;
+            amb[1 * kHop + i] *= kUpmixMakeup;
+        }
+        const float scene_rear_gain = (profile_ == Profile::Music) ? 0.28f
+                                    : (profile_ == Profile::Movie ? 0.36f : 0.32f);
+        ambience_delay_.process(amb.data(), rear.data(), kHop);
+        for (int i = 0; i < kHop; ++i) {
+            feeds_[3 * kHop + i] = rear[0 * kHop + i] * scene_rear_gain;
+            feeds_[4 * kHop + i] = rear[1 * kHop + i] * scene_rear_gain;
+        }
+        const float lfe_scale = (profile_ == Profile::Music) ? 0.24f
+                              : (profile_ == Profile::Movie ? 0.20f : 0.16f);
+        for (int i = 0; i < kHop; ++i) {
+            lfe_[i] = (fl[i] + fr[i]) * lfe_scale;
+        }
+        has_lfe = true;
+        return;
+    }
 
     for (int i = 0; i < kHop; ++i) {
         float mid = 0.5f * (fl[i] + fr[i]);
@@ -878,14 +1205,15 @@ void Renderer::make_surround_feeds(bool& has_lfe) {
 
 void Renderer::apply_speech_eq(float* out_l, float* out_r) {
     if (profile_ != Profile::Speech) return;
+    BiquadFilter& shelf = (device_ == DeviceKind::Speakers) ? speech_presence_ : speech_presence_hp_;
     std::array<float, kHop> tmp{};
     speech_hp_.process(out_l, tmp.data(), 0, kHop);
-    speech_presence_.process(tmp.data(), out_l, 0, kHop);
+    shelf.process(tmp.data(), out_l, 0, kHop);
     speech_tame_.process(out_l, tmp.data(), 0, kHop);
     std::copy(tmp.begin(), tmp.end(), out_l);
     std::fill(tmp.begin(), tmp.end(), 0.0f);
     speech_hp_.process(out_r, tmp.data(), 1, kHop);
-    speech_presence_.process(tmp.data(), out_r, 1, kHop);
+    shelf.process(tmp.data(), out_r, 1, kHop);
     speech_tame_.process(out_r, tmp.data(), 1, kHop);
     std::copy(tmp.begin(), tmp.end(), out_r);
 }
@@ -895,9 +1223,11 @@ void Renderer::render_headphones(bool has_lfe, float* out_l, float* out_r) {
     direct_.process(feeds_.data(), ears_.data());
 
     if (reverb_) {
+        const float surr_send = (profile_ == Profile::Music) ? 0.25f : 0.35f;
+        const float rear_send = (profile_ == Profile::Music) ? 0.15f : 0.25f;
         for (int i = 0; i < kHop; ++i) {
-            room_send_[0 * kHop + i] = 0.5f * (feeds_[0 * kHop + i] + 0.7f * feeds_[2 * kHop + i] + feeds_[5 * kHop + i] + feeds_[3 * kHop + i]);
-            room_send_[1 * kHop + i] = 0.5f * (feeds_[1 * kHop + i] + 0.7f * feeds_[2 * kHop + i] + feeds_[6 * kHop + i] + feeds_[4 * kHop + i]);
+            room_send_[0 * kHop + i] = 0.5f * (1.05f * feeds_[0 * kHop + i] + 0.90f * feeds_[2 * kHop + i] + surr_send * feeds_[5 * kHop + i] + rear_send * feeds_[3 * kHop + i]);
+            room_send_[1 * kHop + i] = 0.5f * (1.05f * feeds_[1 * kHop + i] + 0.90f * feeds_[2 * kHop + i] + surr_send * feeds_[6 * kHop + i] + rear_send * feeds_[4 * kHop + i]);
         }
         room_.process(room_send_.data(), room_out_.data());
         for (int i = 0; i < 2 * kHop; ++i) {
@@ -1081,6 +1411,7 @@ void Renderer::process_hop() {
             out_l[i] *= trim;
             out_r[i] *= trim;
         }
+        scene_proc_.process(out_l, out_r, profile_);
     }
 
     const auto cfg = get_profile_params(profile_);
