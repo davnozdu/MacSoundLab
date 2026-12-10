@@ -1,5 +1,7 @@
 # Mac Sound Lab
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Объёмный звук для macOS из того же DSP, что работает на ROG Ally и в Android-модуле
 [DolbySoundMod](https://github.com/davnozdu/DolbySoundMod): виртуальные 7.1,
 бинауральный рендер KU100, нейроразделение голоса StemgenRT и профиль для
@@ -198,3 +200,13 @@ scripts/         build.sh, Info.plist, entitlements
   [x20-speaker-dsp](https://github.com/ismailkose/x20-speaker-dsp) (MIT).
 - ONNX Runtime — MIT, Microsoft.
 - Код приложения — MIT.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
